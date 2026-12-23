@@ -208,6 +208,17 @@ Select an image or video attachment or link to preview it.
 
 File links point to the file on the environment's machine, so moving or deleting the original breaks the preview—save a copy if you need to keep it.
 
+## Open files in another app
+
+Selecting a linked file's name opens it in the side panel. To open it in another app instead, use **Open with** next to the link, or right-click the link (or press **Shift+F10**) when a message lists more than five files. The same menu appears in the file tree, diffs, and workflows.
+
+**Open with** works for any type of file:
+
+- **macOS and Windows** list the app your system opens the file with (for example Preview for PDFs or Excel for spreadsheets), plus **Choose application…** to pick another one. If no app is set for the file type, you are asked to pick one. Code editors are offered for text and code files only. To open a PDF or spreadsheet in an editor, use **Choose application…**, or **Choose editor** in the side panel.
+- **Linux** offers **Open in default app**, which uses your desktop's default app for the file type. It doesn't name the app, and **Choose application…** isn't available.
+
+Files open on the computer that runs the environment, so your system's apps and **Choose application…** only appear when you use T3 Code on that computer. They aren't available in the mobile app, from another computer connected to the environment, or for folders.
+
 ## Files outside the workspace
 
 Following an agent's file link to a file outside the workspace opens it read-only. External HTML files cannot load neighboring scripts, styles, or images.
