@@ -169,7 +169,12 @@ export interface AtomCommand<W, A, E> {
 export type AtomCommandConcurrency<W> =
   | { readonly mode: "parallel" }
   | {
-      readonly mode: "serial" | "singleFlight" | "latest";
+      readonly mode: "singleFlight";
+      /** Inputs without a key run independently. */
+      readonly key: (input: W) => string | undefined;
+    }
+  | {
+      readonly mode: "serial" | "latest";
       readonly key: (input: W) => string;
     };
 
@@ -350,6 +355,7 @@ export function createAtomCommandScheduler(): AtomCommandScheduler {
         ? effect
         : Effect.suspend(() => {
             const key = concurrency.key(input);
+            if (key === undefined) return effect;
             const state = stateFor(registry);
             switch (concurrency.mode) {
               case "serial":

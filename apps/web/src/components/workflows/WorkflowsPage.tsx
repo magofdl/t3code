@@ -7,7 +7,7 @@ import { FileCode2Icon } from "lucide-react";
 import { lazy, Suspense, useEffect, useRef, useState, type MouseEvent } from "react";
 
 import { isElectron } from "~/env";
-import { type FileContextMenuAction, useFileContextMenu } from "../../fileContextMenu";
+import { isFileContextMenuAction, useFileContextMenu } from "../../fileContextMenu";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { readLocalApi } from "../../localApi";
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
@@ -164,11 +164,12 @@ export function WorkflowsPage() {
       filePath: search.file,
       workspaceRoot: directory,
     };
-    void api.contextMenu
-      .show([{ id: COPY_PATH, label: gt`Copy path` }, ...fileMenu.buildItems(target)], {
-        x: event.clientX,
-        y: event.clientY,
-      })
+    const position = { x: event.clientX, y: event.clientY };
+    void fileMenu
+      .buildItems(target)
+      .then((items) =>
+        api.contextMenu.show([{ id: COPY_PATH, label: gt`Copy path` }, ...items], position),
+      )
       .then((picked) => {
         if (picked === null) return;
         if (picked === COPY_PATH) {
@@ -182,7 +183,7 @@ export function WorkflowsPage() {
             );
           });
         }
-        return fileMenu.activate(picked as FileContextMenuAction, target);
+        if (isFileContextMenuAction(picked)) return fileMenu.activate(picked, target);
       });
   };
   // The run stays in the address, so the breadcrumb back to the runs reopens it.

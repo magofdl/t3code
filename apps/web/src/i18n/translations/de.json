@@ -10076,6 +10076,8 @@
   "e302f2ff8b95e12b": "Relativer Pfad konnte nicht kopiert werden",
   "62464c2e857ca14f": "Vollständiger Pfad konnte nicht kopiert werden",
   "b0f0eb1ac68d5dc8": "Zwischenablage-API nicht verfügbar.",
+  "9c76d9013f450145": "Programm auswählen…",
+  "f6bed254558d0a81": "Mit Standardprogramm öffnen",
   "c0da2587fc795ced": "Medienvorschau",
   "ca22903258f8a238": "Im integrierten Browser öffnen",
   "46377bad527326ed": "Herunterladen",
@@ -10290,7 +10292,6 @@
     " öffnen"
   ],
   "d951cb8c12ccd52e": "Öffnen in…",
-  "88c91fd12cf0f7d7": "Editor wählen",
   "cdda050d769e26c1": "Thread-Detailpanel umschalten",
   "635f510f4af6bde9": ["Thread-Details umschalten (", ["shortcut"], ")"],
   "5dbd0ec36daececc": "Thread-Details umschalten",

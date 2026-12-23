@@ -2197,6 +2197,29 @@ code {
   text-decoration: none;
 }
 
+/* Keep punctuation with the filename. Rows with several file links keep each action inline. */
+.chat-markdown :is(li, li > p):has(> span:only-of-type .chat-markdown-open-with) {
+  position: relative;
+  min-height: 1.875rem;
+  padding-inline-end: 6.75rem;
+
+  @media (pointer: coarse) {
+    min-height: 2.75rem;
+  }
+
+  &:is(:hover, :focus-within) {
+    background: color-mix(in srgb, var(--muted) 65%, transparent);
+    border-radius: var(--radius-sm);
+  }
+
+  & > span .chat-markdown-open-with {
+    position: absolute;
+    inset-inline-end: 0;
+    top: 0;
+    max-width: 6.5rem;
+  }
+}
+
 /* Triple-click selection stops at block-level boxes, flex items included, so file chips in
    prose stay inline-level down to the icon and label. Chromium also stops it at
    draggable="true" (desktop native file drags) unless user-select is set back to text. */

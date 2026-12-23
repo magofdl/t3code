@@ -7,11 +7,13 @@ import {
   type ResolvedKeybindingsConfig,
 } from "@t3tools/contracts";
 import { T, useGT, useMessages, Var } from "gt-react";
-import { memo, use, useRef } from "react";
+import { memo, use, useRef, useState } from "react";
 import { BackgroundThreadContext } from "./backgroundThread";
 import { shortcutLabelForCommand } from "../../keybindings";
 import type { FileManagerAction } from "./OpenInPicker.logic";
 import { OPEN_FAVORITE_EDITOR_ATTRIBUTE } from "./OpenInPickerShortcut";
+import { documentChipKindForFileName } from "../../pierre-icons";
+import { useDefaultFileApplication } from "../../fileApplications";
 import { usePreferredEditor } from "../../editorPreferences";
 import { editorLabelForPlatform } from "../../editorLabels";
 import type { MessageResolver } from "../../i18n/messages";
@@ -31,6 +33,7 @@ import {
   MenuItemLabel,
   MenuPopup,
   MenuShortcut,
+  MenuSeparator,
   MenuSub,
   MenuSubTrigger,
   MenuSubPopup,
@@ -78,6 +81,7 @@ export const OpenInPicker = memo(function OpenInPicker({
   availableEditors,
   openInCwd,
   openInCwdIsFile = false,
+  canChooseApplication = false,
   presentation = "toolbar",
   compact = false,
   enableShortcut = true,
@@ -89,6 +93,7 @@ export const OpenInPicker = memo(function OpenInPicker({
   availableEditors: ReadonlyArray<EditorId>;
   openInCwd: string | null;
   openInCwdIsFile?: boolean;
+  canChooseApplication?: boolean;
   presentation?: "toolbar" | "menu";
   compact?: boolean;
   enableShortcut?: boolean;
@@ -114,6 +119,41 @@ export const OpenInPicker = memo(function OpenInPicker({
   const [preferredEditor, setPreferredEditor] = usePreferredEditor(effectiveEditors);
   const isEditorUnavailable = (editor: EditorId | null) =>
     editor === "file-manager" && fileManagerAction === "unavailable";
+
+  const lookupApplication = useDefaultFileApplication();
+  const [application, setApplication] = useState<{
+    path: string;
+    environmentId: EnvironmentId;
+    name: string;
+  } | null>(null);
+  const canOpenFile =
+    canChooseApplication &&
+    openInCwdIsFile &&
+    !!openInCwd &&
+    remote.mode === "local-exec" &&
+    canOperateHost &&
+    availableEditors.includes("file-manager");
+  const onMenuChange = (open: boolean) => {
+    setMenuOpen(open);
+    if (open && canOpenFile && openInCwd) {
+      setApplication(null);
+      void lookupApplication(environmentId, openInCwd).then((name) => {
+        if (name) setApplication({ path: openInCwd, environmentId, name });
+      });
+    }
+  };
+  const openFile = (fileApplication: "default" | "choose") => {
+    if (
+      !canOpenFile ||
+      !openInCwd ||
+      !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+    )
+      return;
+    void openInEditorMutation({
+      environmentId,
+      input: { cwd: openInCwd, editor: "file-manager", position: {}, fileApplication },
+    });
+  };
 
   const openInEditor = async (editorId: EditorId | null): Promise<boolean> => {
     if (!openInCwd) return false;
@@ -175,6 +215,28 @@ export const OpenInPicker = memo(function OpenInPicker({
           : gt`Open from a computer to edit on this machine`
         : null;
 
+  const editorChoices = options.map(({ label, Icon, value, kind }) => (
+    <MenuItem
+      density={presentation === "menu" ? "touch" : "default"}
+      disabled={
+        !openInCwd || !canOpenEditor || (presentation === "menu" && isEditorUnavailable(value))
+      }
+      key={value}
+      onClick={() => {
+        if (presentation === "menu") {
+          void openInEditor(value);
+        } else {
+          setPreferredEditor(value);
+        }
+      }}
+    >
+      <Icon aria-hidden="true" className={getOpenInIconClass(kind)} />
+      <MenuItemLabel>{label}</MenuItemLabel>
+      {value === preferredEditor && openFavoriteEditorShortcutLabel && (
+        <MenuShortcut>{openFavoriteEditorShortcutLabel}</MenuShortcut>
+      )}
+    </MenuItem>
+  ));
   const editorItems = (
     <>
       {unavailableReason !== null ? (
@@ -183,35 +245,34 @@ export const OpenInPicker = memo(function OpenInPicker({
         </MenuItem>
       ) : (
         <>
+          {canOpenFile && (
+            <>
+              <MenuItem onClick={() => openFile("default")}>
+                <MenuItemLabel>
+                  {application?.path === openInCwd && application.environmentId === environmentId
+                    ? gt`Open in ${{ editor: application.name }}`
+                    : gt`Open in default app`}
+                </MenuItemLabel>
+              </MenuItem>
+              <MenuItem onClick={() => openFile("choose")}>
+                <MenuItemLabel>{gt`Choose application…`}</MenuItemLabel>
+              </MenuItem>
+              <MenuSeparator />
+            </>
+          )}
           {options.length === 0 && (
             <MenuItem density={presentation === "menu" ? "touch" : "default"} disabled>
               <T>No installed editors found</T>
             </MenuItem>
           )}
-          {options.map(({ label, Icon, value, kind }) => (
-            <MenuItem
-              density={presentation === "menu" ? "touch" : "default"}
-              disabled={
-                !openInCwd ||
-                !canOpenEditor ||
-                (presentation === "menu" && isEditorUnavailable(value))
-              }
-              key={value}
-              onClick={() => {
-                if (presentation === "menu") {
-                  void openInEditor(value);
-                } else {
-                  setPreferredEditor(value);
-                }
-              }}
-            >
-              <Icon aria-hidden="true" className={getOpenInIconClass(kind)} />
-              <MenuItemLabel>{label}</MenuItemLabel>
-              {value === preferredEditor && openFavoriteEditorShortcutLabel && (
-                <MenuShortcut>{openFavoriteEditorShortcutLabel}</MenuShortcut>
-              )}
-            </MenuItem>
-          ))}
+          {canOpenFile && openInCwd && documentChipKindForFileName(openInCwd) ? (
+            <MenuSub>
+              <MenuSubTrigger>{gt`Choose editor`}</MenuSubTrigger>
+              <MenuSubPopup>{editorChoices}</MenuSubPopup>
+            </MenuSub>
+          ) : (
+            editorChoices
+          )}
           {remote.mode === "remote-links" && !remoteHintSeen && (
             <MenuItem density={presentation === "menu" ? "touch" : "default"} disabled>
               {environmentLabel !== null
@@ -319,14 +380,14 @@ export const OpenInPicker = memo(function OpenInPicker({
       ) : (
         <GroupSeparator {...(!compact ? { className: "hidden @3xl/header-actions:block" } : {})} />
       )}
-      <Menu open={menuOpen} onOpenChange={setMenuOpen}>
+      <Menu open={menuOpen} onOpenChange={onMenuChange}>
         <SharedTooltipTrigger
           render={
             <MenuTrigger
               disabled={isHostEditorDenied}
               render={
                 <ThreadDetailsControl
-                  aria-label={gt`Choose editor`}
+                  aria-label={canOpenFile ? gt`Open with` : gt`Choose editor`}
                   data-toolbar-control=""
                   size={isPanel ? "sm" : "icon-xs"}
                   variant={isPanel ? "ghost" : "outline"}
@@ -336,11 +397,7 @@ export const OpenInPicker = memo(function OpenInPicker({
               }
             />
           }
-          label={
-            <>
-              <T>Choose editor</T>
-            </>
-          }
+          label={canOpenFile ? gt`Open with` : gt`Choose editor`}
         >
           <ChevronDownIcon
             aria-hidden="true"

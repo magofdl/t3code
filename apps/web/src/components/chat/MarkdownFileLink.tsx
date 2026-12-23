@@ -1,16 +1,28 @@
+import {
+  CompactFileActionsContext,
+  offersEditorsFor,
+  openWithMenuItems,
+} from "../../fileApplications";
 import { useNativeFileDrag } from "../../useNativeFileDrag";
 import { useFileMetadata } from "../../hooks/useFileMetadata";
 import { useAssetUrlState } from "../../assets/assetUrls";
 import { formatFilePathForClipboard } from "@t3tools/client-runtime/media-actions";
+import { isMarkdownPreviewFile } from "../files/filePreviewMode";
+import { isBrowserPreviewFile } from "../../browser/openFileInPreview";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import type { ContextMenuSource, EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
-import { memo, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import {
+  type EditorId,
+  type ContextMenuSource,
+  type EnvironmentId,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
+import { memo, use, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { useGT } from "gt-react";
-import { FolderIcon } from "lucide-react";
+import { ChevronDownIcon, FolderIcon } from "lucide-react";
 
 import { contextMenuSourceOf, openContextMenuFromKeyboard } from "../../contextMenuSource";
 import { readLocalApi } from "../../localApi";
@@ -19,6 +31,7 @@ import { shouldOpenMarkdownFileLinkInEditor } from "../../markdown-links";
 import type { markdownFileCopyPaths } from "../../markdownFileHostPath";
 import { documentChipKindForFileName } from "../../pierre-icons";
 import { ContextChip } from "../ContextChip";
+import { Button } from "../ui/button";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { SharedTooltipTrigger, useSharedTooltip, withSharedTooltip } from "../ui/shared-tooltip";
 import { MarkdownLinkContext } from "./ChatMarkdownMedia";
@@ -49,6 +62,18 @@ interface MarkdownFileLinkProps {
   theme: "light" | "dark";
   threadRef?: ScopedThreadRef | undefined;
   onOpen?: (() => Promise<AtomCommandResult<unknown, unknown>>) | undefined;
+  fileActions?:
+    | {
+        canChooseApplication: boolean;
+        preferredEditor: EditorId | null;
+        availableEditors: readonly EditorId[];
+        defaultApplication: () => Promise<string | null>;
+        open: (
+          editor: EditorId,
+          chooseApplication?: boolean,
+        ) => Promise<AtomCommandResult<unknown, unknown>>;
+      }
+    | undefined;
   onOpenInPanel: (panelPath: string, line: number | undefined) => void;
   /** Opens the file in the thread's diff, or null when no turn changed it. */
   resolveOpenInDiff?: (() => (() => void) | null) | undefined;
@@ -64,7 +89,7 @@ interface MarkdownFileLinkProps {
   children?: ReactNode;
 }
 
-const MARKDOWN_FILE_LINK_CLASS_NAME = "chat-markdown-file-link";
+const MARKDOWN_FILE_LINK_CLASS_NAME = "chat-markdown-file-link min-w-0";
 
 export const MarkdownFileLink = memo(function MarkdownFileLink({
   environmentId,
@@ -81,6 +106,7 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
   theme,
   threadRef,
   onOpen,
+  fileActions,
   onOpenInPanel,
   resolveOpenInDiff,
   openInEditorMenuLabel,
@@ -96,13 +122,15 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
   const gt = useGT();
   const nativeDrag = useNativeFileDrag(environmentId, resolveDragPath);
   const isDirectory = useFileMetadata(environmentId, iconPath)?.kind === "directory";
-  const handleOpenInEditor = () => {
-    if (!onOpen) {
+  const file = isDirectory ? undefined : fileActions;
+  const chipKind = documentChipKindForFileName(iconPath) ?? "mention";
+  const handleOpenFile = (open = onOpen) => {
+    if (!open) {
       return;
     }
     void (async () => {
       try {
-        const result = await onOpen();
+        const result = await open();
         if (result._tag === "Success" || isAtomCommandInterrupted(result)) {
           return;
         }
@@ -143,7 +171,7 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
       onOpenMedia();
       return;
     }
-    handleOpenInEditor();
+    handleOpenFile();
   };
 
   const handleOpenInBrowser = () => {
@@ -255,32 +283,52 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
   const showFileContextMenu = async (
     position: { x: number; y: number },
     source: ContextMenuSource,
+    applicationsOnly = false,
   ) => {
     const api = readLocalApi();
     if (!api) return;
 
     try {
       const copyItems = markdownFileCopyMenuItems({ targetPath, workspaceRelativePath });
-      const openInDiff = resolveOpenInDiff?.() ?? null;
-      const clicked = await api.contextMenu.show(
-        [
-          ...(onOpenMedia ? ([{ id: "preview-media", label: gt`Preview media` }] as const) : []),
-          ...(openInDiff ? ([{ id: "open-in-diff", label: gt`Open diff` }] as const) : []),
-          ...(onOpen ? ([{ id: "open", label: openInEditorMenuLabel }] as const) : []),
-          ...(onOpenInBrowser
-            ? ([{ id: "open-in-browser", label: gt`Open in integrated browser` }] as const)
-            : []),
-          ...(onReveal && revealLabel ? ([{ id: "reveal", label: revealLabel }] as const) : []),
-          ...(onDownload && !isDirectory
-            ? ([
-                { id: "download", label: gt({ context: "verb, saves a file" })`Download` },
-              ] as const)
-            : []),
-          ...copyItems.map(({ id, label }) => ({ id, label })),
-        ] as const,
-        position,
-        source,
-      );
+      const openInDiff = applicationsOnly ? null : (resolveOpenInDiff?.() ?? null);
+      const defaultApp = file?.canChooseApplication
+        ? await file.defaultApplication().catch(() => null)
+        : null;
+      const showEditors = offersEditorsFor(iconPath, file?.canChooseApplication === true);
+      const applications = file
+        ? openWithMenuItems({
+            path: iconPath,
+            canChooseApplication: file.canChooseApplication,
+            defaultApplication: defaultApp,
+            defaultApplicationFallback: applicationsOnly ? gt`Open in default app` : undefined,
+            editorIds: file.availableEditors,
+            chooseApplicationLabel: gt`Choose application…`,
+          })
+        : [];
+      const items = applicationsOnly
+        ? applications
+        : ([
+            ...(onOpenMedia ? ([{ id: "preview-media", label: gt`Preview media` }] as const) : []),
+            ...(openInDiff ? ([{ id: "open-in-diff", label: gt`Open diff` }] as const) : []),
+            ...(file ? ([{ id: "open-file", label: gt`Open in default app` }] as const) : []),
+            ...(onOpen && showEditors && file?.preferredEditor !== "file-manager"
+              ? ([{ id: "open", label: openInEditorMenuLabel }] as const)
+              : []),
+            ...(applications.length
+              ? ([{ id: "open-with", label: gt`Open with`, children: applications }] as const)
+              : []),
+            ...(onOpenInBrowser
+              ? ([{ id: "open-in-browser", label: gt`Open in integrated browser` }] as const)
+              : []),
+            ...(onReveal && revealLabel ? ([{ id: "reveal", label: revealLabel }] as const) : []),
+            ...(onDownload && !isDirectory
+              ? ([
+                  { id: "download", label: gt({ context: "verb, saves a file" })`Download` },
+                ] as const)
+              : []),
+            ...copyItems.map(({ id, label }) => ({ id, label })),
+          ] as const);
+      const clicked = await api.contextMenu.show(items, position, source);
 
       if (clicked === "preview-media") {
         onOpenMedia?.();
@@ -291,7 +339,16 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
         return;
       }
       if (clicked === "open") {
-        handleOpenInEditor();
+        handleOpenFile();
+        return;
+      }
+      const application = applications.find(({ id }) => id === clicked)?.id;
+      if (file && (clicked === "open-file" || application !== undefined)) {
+        handleOpenFile(() =>
+          application?.startsWith("editor:")
+            ? file.open(application.slice("editor:".length) as EditorId)
+            : file.open("file-manager", application === "choose-application"),
+        );
         return;
       }
       if (clicked === "open-in-browser") {
@@ -350,12 +407,11 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
     canOpenInBrowser,
     canOpenInPanel,
   });
-  const chipKind = documentChipKindForFileName(iconPath) ?? "mention";
   const handlePrimaryClick = (event: ReactMouseEvent<HTMLElement>) => {
     event.preventDefault();
     event.stopPropagation();
     if (onOpen && shouldOpenMarkdownFileLinkInEditor(event)) {
-      handleOpenInEditor();
+      handleOpenFile();
       return;
     }
     if (useBrowserPrimaryAction) {
@@ -446,14 +502,46 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
         <MarkdownLinkContext value>{children}</MarkdownLinkContext>
       </a>
     );
-  if (sharedTooltip) return withSharedTooltip(trigger, sharedTooltip);
-  return (
+  const link = sharedTooltip ? (
+    withSharedTooltip(trigger, sharedTooltip)
+  ) : (
     <SharedTooltipTrigger
       render={trigger}
       label={tooltipContent}
       variant="path"
       className="pointer-events-auto"
     />
+  );
+  if (!file || children !== undefined || use(CompactFileActionsContext)) return link;
+  if (chipKind === "mention" && !isMarkdownPreviewFile(iconPath) && !isBrowserPreviewFile(iconPath))
+    return link;
+  return (
+    <span className="inline-flex max-w-full items-center gap-1.5 align-middle">
+      {link}
+      <span className="chat-markdown-open-with inline-flex min-w-0 shrink-0">
+        <Button
+          size="xs"
+          variant="outline"
+          aria-haspopup="menu"
+          aria-description={label}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            const bounds = event.currentTarget.getBoundingClientRect();
+            void showFileContextMenu(
+              { x: bounds.left, y: bounds.bottom },
+              contextMenuSourceOf(event),
+              true,
+            );
+          }}
+          onContextMenu={handleContextMenu}
+          onKeyDown={openContextMenuFromKeyboard}
+        >
+          <span className="max-w-16 truncate">{gt`Open with`}</span>
+          <ChevronDownIcon aria-hidden="true" />
+        </Button>
+      </span>
+    </span>
   );
 }, areMarkdownFileLinkPropsEqual);
 
@@ -476,6 +564,7 @@ function areMarkdownFileLinkPropsEqual(
     previous.threadRef === next.threadRef &&
     previous.isAppBundle === next.isAppBundle &&
     previous.onOpen === next.onOpen &&
+    previous.fileActions === next.fileActions &&
     previous.onOpenInPanel === next.onOpenInPanel &&
     previous.resolveOpenInDiff === next.resolveOpenInDiff &&
     previous.openInEditorMenuLabel === next.openInEditorMenuLabel &&

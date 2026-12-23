@@ -40,6 +40,7 @@ import { EnvironmentRpcUnavailableError } from "../rpc/client.ts";
 import type * as RpcSession from "../rpc/session.ts";
 import { createReviewEnvironmentAtoms } from "./review.ts";
 import { createPreviewEnvironmentAtoms } from "./preview.ts";
+import { createShellEnvironmentAtoms } from "./shellCommands.ts";
 import type { QueryPersistence } from "./queryPersistence.ts";
 import { createTerminalEnvironmentAtoms } from "./terminal.ts";
 import {
@@ -2316,6 +2317,151 @@ describe("environment query lifecycle", () => {
 describe("runtime command runner", () => {
   const start = <A, E>(effect: Effect.Effect<A, E>) =>
     Effect.forkChild(Effect.exit(effect), { startImmediately: true });
+
+  describe("file opening", () => {
+    const environmentId = QUERY_ENVIRONMENT.environmentId;
+    const input = {
+      editor: "file-manager",
+      cwd: "/repo/a • b.pdf",
+      fileApplication: "choose",
+    } as const;
+    const target = { environmentId, input };
+    const session = (open: () => Effect.Effect<void, unknown>) =>
+      ({ client: { [WS_METHODS.shellOpenInEditor]: open } }) as unknown as RpcSession.RpcSession;
+    const setup = Effect.fn("TestFileOpening.setup")(function* (
+      open: () => Effect.Effect<void, unknown>,
+    ) {
+      const harness = yield* makeEnvironmentQueryHarness(Effect.void, {
+        rpcSession: session(open),
+      });
+      const registry = AtomRegistry.make();
+      yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+      const { openInEditor } = createShellEnvironmentAtoms(harness.runtime);
+      const run = (request: Parameters<typeof openInEditor.run>[1] = target, client = registry) =>
+        openInEditor.run(client, request);
+      return { run, supervisorSession: harness.supervisorSession };
+    });
+
+    it.effect.each(
+      (["choose", "default"] as const).flatMap((fileApplication) =>
+        [1, 2, 5].flatMap((count) =>
+          (["success", "failure", "interruption"] as const).map((outcome) => ({
+            fileApplication,
+            count,
+            outcome,
+          })),
+        ),
+      ),
+    )(
+      "shares pending file opens and releases them on settlement ($fileApplication, $count callers, $outcome)",
+      ({ fileApplication, count, outcome }) =>
+        Effect.gen(function* () {
+          const started = Latch.makeUnsafe();
+          const release = Latch.makeUnsafe();
+          const finish =
+            outcome === "success"
+              ? Effect.void
+              : outcome === "failure"
+                ? Effect.fail(OFFLINE_QUERY_FAILURE)
+                : Effect.interrupt;
+          const open = vi.fn(() => {
+            started.openUnsafe();
+            return release.await.pipe(Effect.andThen(finish));
+          });
+          const { run } = yield* setup(open);
+          const launch = () => run({ environmentId, input: { ...input, fileApplication } });
+          const callers = yield* Effect.forEach(Array.from({ length: count }), () =>
+            start(launch()),
+          );
+          yield* started.await;
+          release.openUnsafe();
+          for (const caller of callers) {
+            const result = yield* Fiber.join(caller);
+            expect(Exit.isSuccess(result)).toBe(outcome === "success");
+            expect(Exit.isFailure(result) && Cause.hasInterruptsOnly(result.cause)).toBe(
+              outcome === "interruption",
+            );
+          }
+          expect(open).toHaveBeenCalledTimes(1);
+          open.mockReturnValueOnce(Effect.void);
+          yield* launch();
+          expect(open).toHaveBeenCalledTimes(2);
+        }),
+    );
+
+    it.effect("isolates independent file opens and ignores stale completion", () =>
+      Effect.gen(function* () {
+        const closing = Latch.makeUnsafe();
+        const finishClosing = Latch.makeUnsafe();
+        const release = Latch.makeUnsafe();
+        const started = Latch.makeUnsafe();
+        const open = vi
+          .fn(() => release.await)
+          .mockImplementationOnce(() => {
+            started.openUnsafe();
+            return Effect.never.pipe(
+              Effect.onInterrupt(() => {
+                closing.openUnsafe();
+                return finishClosing.await;
+              }),
+            );
+          });
+        const { run } = yield* setup(open);
+        const abandoned = yield* start(run());
+        yield* started.await;
+        const stopping = yield* start(Fiber.interrupt(abandoned));
+        yield* closing.await;
+        const replacement = yield* start(run());
+        finishClosing.openUnsafe();
+        yield* Fiber.join(stopping);
+        const follower = yield* start(run());
+        yield* Fiber.interrupt(replacement);
+        const another = yield* start(run());
+        const otherClient = AtomRegistry.make();
+        yield* Effect.addFinalizer(() => Effect.sync(() => otherClient.dispose()));
+        const independent = yield* Effect.forEach(
+          [
+            run(target, otherClient),
+            run({ environmentId: EnvironmentId.make("other"), input }),
+            run({ environmentId, input: { ...input, cwd: "/repo/A • b.pdf" } }),
+            run({ environmentId, input: { ...input, fileApplication: "default" } }),
+            run({ environmentId, input: { editor: "vscode", cwd: input.cwd } }),
+            run({ environmentId, input: { editor: "vscode", cwd: input.cwd } }),
+          ],
+          (operation) => start(operation),
+        );
+        release.openUnsafe();
+        for (const fiber of [follower, another, ...independent]) {
+          expect(yield* Fiber.join(fiber)).toEqual(Exit.succeed(undefined));
+        }
+        expect(open).toHaveBeenCalledTimes(2 + independent.length);
+      }),
+    );
+
+    it.effect("never replays a lost or offline file open on reconnection", () =>
+      Effect.gen(function* () {
+        const sent = Latch.makeUnsafe();
+        const lost = Latch.makeUnsafe();
+        const open = vi.fn(() => {
+          sent.openUnsafe();
+          return lost.await.pipe(Effect.andThen(Effect.fail(OFFLINE_QUERY_FAILURE)));
+        });
+        const { run, supervisorSession } = yield* setup(open);
+        const pending = yield* start(run());
+        yield* sent.await;
+        yield* SubscriptionRef.set(supervisorSession, Option.none());
+        lost.openUnsafe();
+        expect(Exit.isFailure(yield* Fiber.join(pending))).toBe(true);
+        expect(yield* Effect.flip(run())).toBeInstanceOf(EnvironmentRpcUnavailableError);
+        const next = vi.fn(() => Effect.void);
+        yield* SubscriptionRef.set(supervisorSession, Option.some(session(next)));
+        expect(open).toHaveBeenCalledTimes(1);
+        expect(next).not.toHaveBeenCalled();
+        yield* run();
+        expect(next).toHaveBeenCalledTimes(1);
+      }),
+    );
+  });
 
   it.effect("serializes a lane, and skips a queued command its caller stopped waiting for", () =>
     Effect.gen(function* () {

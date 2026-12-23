@@ -71,7 +71,7 @@ import { OpenInPicker } from "~/components/chat/OpenInPicker";
 import { fileManagerActionForPath } from "~/components/chat/OpenInPicker.logic";
 import { MediaVideoPlayer } from "~/components/media/MediaVideoPlayer";
 import { MediaActions, type MediaActionSource } from "~/components/media/MediaActions";
-import { useRemoteOpenState } from "~/remoteOpen";
+import { useRemoteOpenResolution } from "~/remoteOpen";
 import { useClientSettings } from "~/hooks/useSettings";
 import { useTheme } from "~/hooks/useTheme";
 import { useStableCallback } from "~/hooks/useStableCallback";
@@ -1372,7 +1372,7 @@ function FilePreviewPanelContent({
   const canOperatePreview = useEnvironmentScope(environmentId, AuthPreviewOperateScope);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const hostEnvironmentId = useAtomValue(hostEnvironmentIdAtom);
-  const remoteOpenState = useRemoteOpenState(environmentId);
+  const remoteOpen = useRemoteOpenResolution(environmentId);
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const environmentHttpBaseUrl = useEnvironmentHttpBaseUrl(environmentId);
   const previewAvailable = usePreviewAvailable(environmentId);
@@ -1760,7 +1760,7 @@ function FilePreviewPanelContent({
           {absolutePath &&
           (environmentId === primaryEnvironmentId ||
             environmentId === hostEnvironmentId ||
-            remoteOpenState.mode !== "local-exec") ? (
+            remoteOpen.state.mode !== "local-exec") ? (
             <OpenInPicker
               environmentId={environmentId}
               keybindings={keybindings}
@@ -1768,6 +1768,10 @@ function FilePreviewPanelContent({
               enableShortcut={openInShortcutEnabled}
               openInCwd={absolutePath}
               openInCwdIsFile={file.isFile}
+              canChooseApplication={
+                remoteOpen.isResolved &&
+                serverConfig?.environment.capabilities.shellChooseApplication === true
+              }
               compact
               fileManagerAction={fileManagerAction}
             />

@@ -11,6 +11,7 @@ const state = vi.hoisted(() => ({
   remote: { mode: "local-exec" } as RemoteOpenState,
   clientEditors: ["vscode"] as readonly EditorId[],
   run: vi.fn(),
+  lookup: vi.fn(),
   openUrl: vi.fn(),
   setPreferred: vi.fn(),
   markHintSeen: vi.fn(),
@@ -34,10 +35,14 @@ vi.mock(import("../../state/session"), async (importOriginal) => {
       )) as never,
   };
 });
-vi.mock(import("../../state/use-atom-command"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  useAtomCommand: (() => state.run) as never,
-}));
+vi.mock(import("../../state/use-atom-command"), async (importOriginal) => {
+  const { shellEnvironment } = await import("../../state/shell");
+  return {
+    ...(await importOriginal()),
+    useAtomCommand: ((command: unknown) =>
+      command === shellEnvironment.defaultFileApplication ? state.lookup : state.run) as never,
+  };
+});
 vi.mock(import("../../state/environments"), async (importOriginal) => ({
   ...(await importOriginal()),
   useEnvironment: (() => ({ label: "Test host" })) as never,
@@ -79,6 +84,7 @@ async function setup() {
   state.allowed.clear();
   state.remote = { mode: "local-exec" };
   state.clientEditors = editors;
+  state.lookup.mockReset().mockResolvedValue(AsyncResult.success("One Markdown"));
   state.run.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.openUrl.mockReset().mockResolvedValue(true);
   state.setPreferred.mockReset();
@@ -98,7 +104,12 @@ async function setup() {
   async function renderPicker(
     availableEditors: readonly EditorId[] = editors,
     panel = false,
-    { openInCwd = "/work/project", fileManagerAction = "open" as FileManagerAction } = {},
+    {
+      openInCwd = "/work/project",
+      fileManagerAction = "open" as FileManagerAction,
+      isFile = false,
+      canChooseApplication = false,
+    } = {},
   ) {
     await act(async () => {
       for (const listener of state.listeners) listener();
@@ -108,6 +119,8 @@ async function setup() {
           keybindings={DEFAULT_RESOLVED_KEYBINDINGS}
           availableEditors={availableEditors}
           openInCwd={openInCwd}
+          openInCwdIsFile={isFile}
+          canChooseApplication={canChooseApplication}
           fileManagerAction={fileManagerAction}
           displayMode={panel ? "panel" : "toolbar"}
           compact={!panel}
@@ -190,6 +203,68 @@ describe("host editor access", () => {
 });
 
 describe("previewed file targets", () => {
+  it.each(["default", "choose"] as const)(
+    "opens the previewed file via %s without changing the preferred editor",
+    async (mode) => {
+      await using fixture = await setup();
+      state.allowed.add(selected);
+      const cwd = "/work/Notes.md";
+      await fixture.renderPicker(["vscode", "file-manager"], false, {
+        openInCwd: cwd,
+        isFile: true,
+        canChooseApplication: true,
+        fileManagerAction: "reveal",
+      });
+      expect(state.lookup).not.toHaveBeenCalled();
+      await fixture.click(fixture.byLabel("Open with"));
+      const labels = () => fixture.menuItems().map((item) => item.textContent);
+      await vi.waitFor(() => expect(labels()).toContain("Open in One Markdown"));
+      expect(labels()).toContain("Choose application…");
+      expect(state.lookup.mock.lastCall![0]).toEqual({
+        environmentId: selected,
+        input: { path: cwd },
+      });
+      expect(state.run).not.toHaveBeenCalled();
+      const action = mode === "default" ? "Open in One Markdown" : "Choose application…";
+      await fixture.click(fixture.menuItems().find((item) => item.textContent === action)!);
+      expect(state.run).toHaveBeenCalledExactlyOnceWith({
+        environmentId: selected,
+        input: { cwd, position: {}, editor: "file-manager", fileApplication: mode },
+      });
+      expect(state.setPreferred).not.toHaveBeenCalled();
+      await fixture.pressOpenFavorite();
+      expect(state.run).toHaveBeenLastCalledWith({
+        environmentId: selected,
+        input: { cwd, position: {}, editor: "vscode" },
+      });
+    },
+  );
+
+  it("keeps file actions out of folder, legacy and remote editor pickers", async () => {
+    await using fixture = await setup();
+    state.allowed.add(selected);
+    for (const [isFile, canChooseApplication, remote] of [
+      [false, true, false],
+      [true, false, false],
+      [true, true, true],
+    ] as const) {
+      if (remote)
+        state.remote = { mode: "remote-links", host: { kind: "ssh-alias", host: "sample" } };
+      await fixture.renderPicker(["vscode", "file-manager"], false, {
+        isFile,
+        canChooseApplication,
+      });
+      await fixture.click(fixture.byLabel("Choose editor"));
+      await vi.waitFor(() => expect(fixture.menuItems().length).toBeGreaterThan(0));
+      expect(
+        fixture.menuItems().some((item) => item.textContent?.includes("Choose application")),
+      ).toBe(false);
+      await fixture.click(fixture.byLabel("Choose editor"));
+    }
+    expect(state.lookup).not.toHaveBeenCalled();
+    expect(state.run).not.toHaveBeenCalled();
+  });
+
   it("opens a file whose name ends in a number as an exact path", async () => {
     await using fixture = await setup();
     const {

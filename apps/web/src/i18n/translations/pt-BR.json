@@ -10021,6 +10021,8 @@
   "e302f2ff8b95e12b": "Falha ao copiar o caminho relativo",
   "62464c2e857ca14f": "Falha ao copiar o caminho completo",
   "b0f0eb1ac68d5dc8": "API da área de transferência indisponível.",
+  "9c76d9013f450145": "Escolher aplicativo…",
+  "f6bed254558d0a81": "Abrir no aplicativo padrão",
   "c0da2587fc795ced": "Pré-visualizar mídia",
   "ca22903258f8a238": "Abrir no navegador integrado",
   "46377bad527326ed": "Baixar",
@@ -10233,7 +10235,6 @@
     }
   ],
   "d951cb8c12ccd52e": "Abrir no…",
-  "88c91fd12cf0f7d7": "Escolher editor",
   "cdda050d769e26c1": "Alternar painel de detalhes da thread",
   "635f510f4af6bde9": ["Alternar detalhes da thread (", ["shortcut"], ")"],
   "5dbd0ec36daececc": "Alternar detalhes da thread",

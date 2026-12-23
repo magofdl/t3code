@@ -9826,6 +9826,8 @@
   "e302f2ff8b95e12b": "Failed to copy relative path",
   "62464c2e857ca14f": "Failed to copy full path",
   "b0f0eb1ac68d5dc8": "Clipboard API unavailable.",
+  "9c76d9013f450145": "Choose application…",
+  "f6bed254558d0a81": "Open in default app",
   "c0da2587fc795ced": "Preview media",
   "ca22903258f8a238": "Open in integrated browser",
   "46377bad527326ed": "Download",
@@ -10039,7 +10041,6 @@
     }
   ],
   "d951cb8c12ccd52e": "Open in…",
-  "88c91fd12cf0f7d7": "Choose editor",
   "cdda050d769e26c1": "Toggle thread details panel",
   "635f510f4af6bde9": ["Toggle thread details (", ["shortcut"], ")"],
   "5dbd0ec36daececc": "Toggle thread details",

@@ -1,3 +1,4 @@
+import { CompactFileActionsContext, useDefaultFileApplication } from "../fileApplications";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages } from "gt-react";
@@ -479,6 +480,7 @@ function markdownServerConfigFields(config: ServerConfig | null, serverBrowser: 
     issuesEnabled: config?.environment.capabilities.issues === true,
     serverBrowser,
     isMacOS: config?.environment.platform.os === "darwin",
+    canChooseApplication: config?.environment.capabilities.shellChooseApplication === true,
     availableEditors: config?.availableEditors ?? NO_MARKDOWN_EDITORS,
     revealInFileManager:
       config?.shellRevealInFileManager === true && config.availableEditors.includes("file-manager")
@@ -496,6 +498,7 @@ function markdownServerConfigFieldsEqual(
     previous.issuesEnabled === next.issuesEnabled &&
     previous.serverBrowser === next.serverBrowser &&
     previous.isMacOS === next.isMacOS &&
+    previous.canChooseApplication === next.canChooseApplication &&
     previous.revealInFileManager === next.revealInFileManager &&
     previous.availableEditors.length === next.availableEditors.length &&
     previous.availableEditors.every((editor, index) => editor === next.availableEditors[index])
@@ -757,6 +760,7 @@ function useChatMarkdownState(
     availableEditors,
     revealInFileManager,
     isMacOS,
+    canChooseApplication,
     serverBrowser,
   } = useAtomValue(markdownServerConfigFieldsAtom(environmentId));
   const canPreviewFiles =
@@ -783,6 +787,7 @@ function useChatMarkdownState(
   const [preferredEditor] = usePreferredEditor(availableEditors);
   const preferredEditorMenuLabel = openInEditorMenuLabel(preferredEditor, messages);
   const openInPreferredEditor = useOpenInPreferredEditor(environmentId, availableEditors, cwd);
+  const defaultFileApplication = useDefaultFileApplication();
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, {
     reportFailure: false,
   });
@@ -1093,6 +1098,12 @@ function useChatMarkdownState(
         findWorkspaceMatch: () => findWorkspaceFileMatch(fileLinkMeta),
       });
     const isAppBundle = isMacOS && fileLinkMeta.filePath.endsWith(".app");
+    const canOpenFile =
+      environmentId !== null &&
+      canUseShellActions &&
+      !isAppBundle &&
+      isHostPath(fileLinkMeta.filePath) &&
+      availableEditors.includes("file-manager");
     const canOpenApp =
       environmentId !== null &&
       isAppBundle &&
@@ -1163,6 +1174,47 @@ function useChatMarkdownState(
             : undefined
         }
         openInEditorMenuLabel={canOpenApp ? gt`Open app` : preferredEditorMenuLabel}
+        fileActions={
+          canOpenFile
+            ? {
+                canChooseApplication,
+                preferredEditor,
+                availableEditors,
+                defaultApplication: async () => {
+                  const { absolutePath } = await resolveHostPath();
+                  return defaultFileApplication(environmentId, absolutePath);
+                },
+                open: async (editor, chooseApplication) => {
+                  const { absolutePath } = await resolveHostPath();
+                  if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
+                    return AsyncResult.failure(
+                      Cause.fail(
+                        new Error(gt`This connection cannot open an editor on this environment.`),
+                      ),
+                    );
+                  }
+                  return openInEditor({
+                    environmentId,
+                    input: {
+                      cwd: absolutePath,
+                      editor,
+                      position:
+                        editor === "file-manager"
+                          ? {}
+                          : {
+                              line: fileLinkMeta.line,
+                              column: fileLinkMeta.column,
+                            },
+                      ...(editor === "file-manager"
+                        ? { fileApplication: chooseApplication ? "choose" : "default" }
+                        : {}),
+                      ...(editor !== "file-manager" && cwd ? { projectRoot: cwd } : {}),
+                    },
+                  });
+                },
+              }
+            : undefined
+        }
         onReveal={
           canUseShellActions && revealInFileManagerLabel !== undefined
             ? async () => revealFileInFileManager((await resolveHostPath()).absolutePath)
@@ -1249,6 +1301,46 @@ const ChatMarkdownRendererContext = React.createContext<
 // Isolate streamed source text from the renderer context; only offset-based renderers need it.
 const ChatMarkdownTextContext = React.createContext("");
 
+const MAX_INLINE_FILE_ACTIONS = 5;
+
+function hasManyFileLinks(group: HastElement, state: ChatMarkdownComponentState) {
+  const { cwd, imageBaseDir, markdownFileLinkMetaByHref, inlineCodeFileLinkMetaByText } = state;
+  let files = 0;
+  const visit = (node: HastElement): boolean => {
+    if (node.tagName === "a") {
+      const href = normalizeMarkdownLinkHrefKey(String(node.properties.href ?? ""));
+      if (
+        markdownFileLinkMetaByHref.has(href) ||
+        resolveMarkdownFileLinkMeta(href, cwd, imageBaseDir ?? cwd)
+      )
+        files++;
+    } else if (node.tagName === "code" && node.properties.dataInlineCode != null) {
+      const text = hastPlainTextDeep(node).trim();
+      if (
+        inlineCodeFileLinkMetaByText.has(text) ||
+        resolveInlineCodeFileLinkMeta(text, cwd, imageBaseDir ?? cwd)
+      )
+        files++;
+    } else {
+      return node.children.some((child) => child.type === "element" && visit(child));
+    }
+    return files > MAX_INLINE_FILE_ACTIONS;
+  };
+  return visit(group);
+}
+
+function FileActionGroup({
+  node,
+  children,
+}: {
+  node?: HastElement | undefined;
+  children: ReactNode;
+}) {
+  const state = use(ChatMarkdownRendererContext);
+  if (use(CompactFileActionsContext) || !node || !hasManyFileLinks(node, state)) return children;
+  return <CompactFileActionsContext value={true}>{children}</CompactFileActionsContext>;
+}
+
 // A quote card is a block. These say nothing else shares its paragraph or list item on that side.
 const LIST_MARKER = String.raw`(?:[-*+]|\d+[.)])[ \t]+`;
 const CITATION_LEADS_BLOCK = new RegExp(
@@ -1321,12 +1413,14 @@ const CHAT_MARKDOWN_COMPONENTS = {
     }
     return <div {...props}>{children}</div>;
   },
-  p: function MarkdownParagraph({ node: _node, children, ...props }) {
+  p: function MarkdownParagraph({ node, children, ...props }) {
     const { skills, threadRef, environmentId } = use(ChatMarkdownRendererContext);
     return (
-      <p {...props}>
-        {renderSkillInlineMarkdownChildren(children, skills, threadRef, environmentId)}
-      </p>
+      <FileActionGroup node={node}>
+        <p {...props}>
+          {renderSkillInlineMarkdownChildren(children, skills, threadRef, environmentId)}
+        </p>
+      </FileActionGroup>
     );
   },
   blockquote: function MarkdownBlockquote({ node: _node, children, ...props }) {
@@ -1355,6 +1449,13 @@ const CHAT_MARKDOWN_COMPONENTS = {
       </div>
     );
   },
+  ul: function MarkdownUnorderedList({ node, ...props }) {
+    return (
+      <FileActionGroup node={node}>
+        <ul {...props} />
+      </FileActionGroup>
+    );
+  },
   ol: function MarkdownOrderedList({ node, start, style, ...props }) {
     const itemValues =
       node?.children?.flatMap((child) =>
@@ -1362,7 +1463,9 @@ const CHAT_MARKDOWN_COMPONENTS = {
       ) ?? [];
     const gutterStyle = orderedListGutterStyle(itemValues, start);
     return (
-      <ol {...props} start={start} style={gutterStyle ? { ...style, ...gutterStyle } : style} />
+      <FileActionGroup node={node}>
+        <ol {...props} start={start} style={gutterStyle ? { ...style, ...gutterStyle } : style} />
+      </FileActionGroup>
     );
   },
   li: function MarkdownListItem({ node, children, ...props }) {
@@ -1998,8 +2101,12 @@ const CHAT_MARKDOWN_COMPONENTS = {
     }
     return <ChatMarkdownImageFallback alt={altText} copyMarkdown={copyMarkdown} kind={kind} />;
   },
-  table: function MarkdownTableRenderer({ node: _node, ...props }) {
-    return <MarkdownTable {...props} />;
+  table: function MarkdownTableRenderer({ node, ...props }) {
+    return (
+      <FileActionGroup node={node}>
+        <MarkdownTable {...props} />
+      </FileActionGroup>
+    );
   },
   details: function MarkdownDetailsRenderer({ node: _node, children, open: detailsOpen, dir }) {
     return (
@@ -2240,6 +2347,9 @@ function markdownIslandOptions(state: ChatMarkdownComponentState): MarkdownIslan
     variant: String(headingLevelOffset),
     isIsland: (node) => {
       switch (node.tagName) {
+        case "ol":
+        case "ul":
+          return hasManyFileLinks(node, state);
         case "a":
         case "img":
         case "pre":
@@ -2261,6 +2371,7 @@ function markdownIslandOptions(state: ChatMarkdownComponentState): MarkdownIslan
           );
         }
         case "p":
+          return hasManyFileLinks(node, state) || hastTextHasChip(node, skills);
         case "li":
           return hastTextHasChip(node, skills);
         default:

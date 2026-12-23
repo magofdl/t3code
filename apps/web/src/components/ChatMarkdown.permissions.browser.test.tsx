@@ -16,8 +16,10 @@ import { useRightPanelStore } from "../rightPanelStore";
 
 const state = vi.hoisted(() => ({
   allowed: true,
+  local: true,
   listeners: new Set<() => void>(),
   openEditor: vi.fn(),
+  defaultApp: vi.fn(),
   link: vi.fn(),
   unlink: vi.fn(),
   search: vi.fn(),
@@ -35,14 +37,17 @@ vi.mock(import("../state/use-atom-query-runner"), async (original) => ({
 }));
 vi.mock(import("../state/use-atom-command"), async (original) => {
   const { threadEnvironment } = await import("../state/threads");
+  const { shellEnvironment } = await import("../state/shell");
   return {
     ...(await original()),
     useAtomCommand: ((command: unknown) =>
-      command === threadEnvironment.linkPullRequest
-        ? state.link
-        : command === threadEnvironment.unlinkPullRequest
-          ? state.unlink
-          : state.openEditor) as never,
+      command === shellEnvironment.defaultFileApplication
+        ? state.defaultApp
+        : command === threadEnvironment.linkPullRequest
+          ? state.link
+          : command === threadEnvironment.unlinkPullRequest
+            ? state.unlink
+            : state.openEditor) as never,
   };
 });
 vi.mock(import("../state/session"), async (original) => {
@@ -82,7 +87,11 @@ vi.mock(import("../state/entities"), async (original) => ({
 }));
 vi.mock(import("../remoteOpen"), async (original) => ({
   ...(await original()),
-  useRemoteOpenResolution: () => ({ state: { mode: "local-exec" }, isResolved: true }) as never,
+  useRemoteOpenResolution: () =>
+    ({
+      state: { mode: state.local ? "local-exec" : "remote-unavailable" },
+      isResolved: true,
+    }) as never,
 }));
 vi.mock(import("../hooks/useLocalStorage"), async (original) => ({
   ...(await original()),
@@ -153,14 +162,16 @@ const serverConfig = {
   availableEditors: ["vscode", "file-manager"] as readonly EditorId[],
   shellRevealInFileManager: true,
   shellRevealInFileManagerKind: "xdg-open",
-  environment: { platform: { os: "linux" }, capabilities: {} },
+  environment: { platform: { os: "darwin" }, capabilities: { shellChooseApplication: true } },
 };
 
 function setup() {
   using stack = new DisposableStack();
   state.allowed = true;
+  state.local = true;
   state.listeners.clear();
   state.pullRequests = [];
+  state.defaultApp.mockReset().mockResolvedValue(AsyncResult.success(null));
   state.openEditor.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.link.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.unlink.mockReset().mockResolvedValue(AsyncResult.success(undefined));
@@ -188,9 +199,9 @@ async function renderMarkdown(text: string) {
   const anchor = () => screen.container.querySelector("a")!;
   return Object.assign(screen, {
     anchor,
-    openContextMenu: () =>
+    openContextMenu: (target = anchor()) =>
       act(async () => {
-        anchor().dispatchEvent(
+        target.dispatchEvent(
           new MouseEvent("contextmenu", {
             bubbles: true,
             cancelable: true,
@@ -217,7 +228,15 @@ it("removes host actions after revocation while keeping file preview and copying
   using _setup = setup();
   await using screen = await renderMarkdown("[Readme](docs/readme.md)");
   await screen.openContextMenu();
-  expect(offeredActions()).toEqual(["open", "reveal", "download", "copy-relative", "copy-full"]);
+  expect(offeredActions()).toEqual([
+    "open-file",
+    "open",
+    "open-with",
+    "reveal",
+    "download",
+    "copy-relative",
+    "copy-full",
+  ]);
   await setAllowed(false);
   state.choose.mockResolvedValue("download");
   await screen.openContextMenu();
@@ -230,6 +249,239 @@ it("removes host actions after revocation while keeping file preview and copying
   await act(async () => screen.anchor().click());
   expect(state.openFile).toHaveBeenCalledWith(threadRef, "docs/readme.md", undefined);
   expect(state.openEditor).not.toHaveBeenCalled();
+});
+
+it("keeps the file position for an editor but gives the system the exact file", async () => {
+  using _setup = setup();
+  await using screen = await renderMarkdown("[Notes](docs/my%20notes.md:12:3)");
+  state.choose.mockResolvedValue("choose-application");
+  await screen.openContextMenu();
+  const submenu = state.choose.mock.lastCall![0].find(
+    (item: { id: string }) => item.id === "open-with",
+  );
+  expect(submenu.children.map((item: { id: string }) => item.id)).toEqual([
+    "editor:vscode",
+    "choose-application",
+  ]);
+  const cwd = "/work/docs/my notes.md";
+  await vi.waitFor(() =>
+    expect(state.openEditor).toHaveBeenCalledExactlyOnceWith({
+      environmentId: threadRef.environmentId,
+      input: { cwd, editor: "file-manager", position: {}, fileApplication: "choose" },
+    }),
+  );
+  state.choose.mockResolvedValue("editor:vscode");
+  await screen.openContextMenu();
+  await vi.waitFor(() =>
+    expect(state.openEditor).toHaveBeenLastCalledWith({
+      environmentId: threadRef.environmentId,
+      input: { cwd, editor: "vscode", position: { line: 12, column: 3 }, projectRoot: "/work" },
+    }),
+  );
+});
+
+it.each(["report.pdf", "Notes.md", "README.MARKDOWN", "Budget.xlsx", "report.html"])(
+  "opens %s in the default app only on explicit request and rechecks permission",
+  async (filename) => {
+    using _setup = setup();
+    await using screen = await renderMarkdown(`[${filename}](${filename})`);
+    await act(async () => screen.anchor().click());
+    expect(state.openEditor).not.toHaveBeenCalled();
+    expect(state.openFile).toHaveBeenCalledWith(threadRef, filename, undefined);
+    const button = screen.getByRole("button", { name: "Open with", exact: true });
+    await userEvent.click(button);
+    await vi.waitFor(() => expect(state.choose).toHaveBeenCalledOnce());
+    expect(state.choose.mock.calls[0]?.[0][0]).toMatchObject({
+      id: "default-application",
+      label: "Open in default app",
+    });
+    expect(offeredActions().at(-1)).toBe("choose-application");
+    expect(state.openEditor).not.toHaveBeenCalled();
+    state.choose.mockResolvedValueOnce("default-application");
+    await userEvent.click(button);
+    await vi.waitFor(() =>
+      expect(state.openEditor).toHaveBeenCalledExactlyOnceWith({
+        environmentId: threadRef.environmentId,
+        input: {
+          cwd: `/work/${filename}`,
+          editor: "file-manager",
+          position: {},
+          fileApplication: "default",
+        },
+      }),
+    );
+    state.choose.mockImplementationOnce(async () => {
+      state.allowed = false;
+      return "default-application";
+    });
+    await userEvent.click(button);
+    await vi.waitFor(() => expect(state.choose).toHaveBeenCalledTimes(3));
+    expect(state.openEditor).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("counts local files per list, including multiple links in a row and nested items", async () => {
+  using _setup = setup();
+  const five = Array.from({ length: 5 }, (_, i) => `- [doc-${i}.md](doc-${i}.md)`).join("\n");
+  await using screen = await renderMarkdown(
+    [
+      five + "\n- [website](https://example.org/extra.pdf)\n- text only",
+      "More files",
+      five + " and [six.pdf](six.pdf)",
+      "Nested files",
+      five + "\n  - [nested.xlsx](nested.xlsx)",
+      "[standalone.md](standalone.md)",
+    ].join("\n\n"),
+  );
+  const lists = screen.container.querySelectorAll("ul");
+  expect(lists[0]!.querySelectorAll("button")).toHaveLength(5);
+  expect(lists[1]!.querySelector("button")).toBeNull();
+  expect(lists[2]!.querySelector("button")).toBeNull();
+  expect(screen.container.querySelectorAll('button[aria-haspopup="menu"]')).toHaveLength(6);
+  expect(state.defaultApp).not.toHaveBeenCalled();
+});
+
+it("also keeps dense tables and paragraphs compact without hiding a separate document", async () => {
+  using _setup = setup();
+  const links = Array.from({ length: 6 }, (_, index) => `[doc-${index}.md](doc-${index}.md)`);
+  await using screen = await renderMarkdown(
+    [
+      links.join(", "),
+      "| Files |\n| --- |\n" + links.map((link) => `| ${link} |`).join("\n"),
+      "[summary.pdf](summary.pdf)",
+    ].join("\n\n"),
+  );
+  expect(screen.container.querySelectorAll("a")).toHaveLength(13);
+  expect(screen.getByRole("button", { name: "Open with", exact: true }).elements()).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "Copy table" }).elements()).toHaveLength(1);
+  expect(screen.container.querySelector("table button")).toBeNull();
+  expect(state.defaultApp).not.toHaveBeenCalled();
+});
+
+it.each([6, 10, 20])(
+  "keeps preview and external actions independent across %i file links",
+  async (count) => {
+    using _setup = setup();
+    const files = Array.from(
+      { length: count },
+      (_, index) => `report-${index + 1}.${["md", "html", "pdf", "xlsx"][index % 4]}`,
+    );
+    const text = files
+      .map((name, i) => `${count === 10 ? `${i + 1}.` : "-"} [${name}](${name}), summary`)
+      .join("\n");
+    await using screen = await renderMarkdown(text);
+    const rows = screen.container.querySelectorAll("li");
+    expect(rows).toHaveLength(count);
+    expect(screen.container.querySelector("li button")).toBeNull();
+    for (const [index, row] of rows.entries()) {
+      const link = row.querySelector("a")!;
+      expect(link.textContent).toContain(files[index]);
+      await act(async () => link.click());
+      expect(state.openFile).toHaveBeenLastCalledWith(threadRef, files[index], undefined);
+    }
+    expect(state.defaultApp).not.toHaveBeenCalled();
+    expect(state.openEditor).not.toHaveBeenCalled();
+    state.defaultApp.mockResolvedValue(AsyncResult.success("Selected app"));
+    state.choose.mockResolvedValue("default-application");
+    for (const index of [count - 1, 0, Math.floor(count / 2)]) {
+      const link = rows[index]!.querySelector("a")!;
+      if (index === 0) {
+        link.focus();
+        await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+      } else {
+        await screen.openContextMenu(link);
+      }
+      expect(state.choose.mock.lastCall![2]).toBe(index === 0 ? "keyboard" : "mouse");
+      expect(state.choose.mock.lastCall![0]).toContainEqual(
+        expect.objectContaining({
+          id: "open-with",
+          label: "Open with",
+          children: expect.arrayContaining([
+            expect.objectContaining({ id: "default-application", label: "Selected app" }),
+          ]),
+        }),
+      );
+      await vi.waitFor(() =>
+        expect(state.openEditor).toHaveBeenLastCalledWith({
+          environmentId: threadRef.environmentId,
+          input: {
+            cwd: `/work/${files[index]}`,
+            editor: "file-manager",
+            position: {},
+            fileApplication: "default",
+          },
+        }),
+      );
+    }
+    expect(state.openFile).toHaveBeenCalledTimes(count);
+    expect(state.defaultApp).toHaveBeenCalledTimes(3);
+    expect(state.openEditor).toHaveBeenCalledTimes(3);
+  },
+);
+
+it("keeps source files and prose links inline without a separate Open button", async () => {
+  using _setup = setup();
+  await using screen = await renderMarkdown("[main.ts](main.ts) and [read the guide](Notes.md)");
+  expect(screen.container.querySelectorAll("a")).toHaveLength(2);
+  expect(screen.container.querySelector('button[aria-haspopup="menu"]')).toBeNull();
+});
+
+it.each([
+  ["report.pdf", "Preview"],
+  ["budget.xlsx", "Microsoft Excel"],
+  ["README.md", "One Markdown"],
+])("offers the host's default app for %s only when opening the menu", async (filename, app) => {
+  using _setup = setup();
+  state.defaultApp.mockResolvedValue(AsyncResult.success(app));
+  await using screen = await renderMarkdown(`[${filename}](${filename})`);
+  expect(state.defaultApp).not.toHaveBeenCalled();
+  state.choose.mockResolvedValueOnce("default-application");
+  await screen.openContextMenu();
+  const path = `/work/${filename}`;
+  expect(state.defaultApp.mock.lastCall![0]).toEqual({
+    environmentId: threadRef.environmentId,
+    input: { path },
+  });
+  const submenu = state.choose.mock.lastCall![0].find(
+    (item: { id: string }) => item.id === "open-with",
+  );
+  expect(submenu.children[0]).toMatchObject({ id: "default-application", label: app });
+  const includeEditors = filename === "README.md";
+  expect(offeredActions().includes("open")).toBe(includeEditors);
+  expect(submenu.children.map((item: { id: string }) => item.id)).toEqual([
+    "default-application",
+    ...(includeEditors ? ["editor:vscode"] : []),
+    "choose-application",
+  ]);
+  await vi.waitFor(() =>
+    expect(state.openEditor).toHaveBeenCalledExactlyOnceWith({
+      environmentId: threadRef.environmentId,
+      input: { cwd: path, editor: "file-manager", position: {}, fileApplication: "default" },
+    }),
+  );
+});
+
+it("keeps the native picker without suggesting code editors when PDF lookup fails", async () => {
+  using _setup = setup();
+  state.defaultApp.mockRejectedValueOnce(new Error("lookup timed out"));
+  await using screen = await renderMarkdown("[report.pdf](report.pdf)");
+  await screen.openContextMenu();
+  expect(offeredActions()).not.toContain("open");
+  const submenu = state.choose.mock.lastCall![0].find(
+    (item: { id: string }) => item.id === "open-with",
+  );
+  expect(submenu.children).toEqual([expect.objectContaining({ id: "choose-application" })]);
+  expect(state.openEditor).not.toHaveBeenCalled();
+});
+
+it("keeps local applications off remote documents even with an identical local path", async () => {
+  using _setup = setup();
+  state.local = false;
+  await using screen = await renderMarkdown("[report.pdf](/work/report.pdf)");
+  await screen.openContextMenu();
+  expect(offeredActions()).toEqual(["download", "copy-relative", "copy-full"]);
+  expect(state.defaultApp).not.toHaveBeenCalled();
+  expect(screen.container.querySelector('button[aria-haspopup="menu"]')).toBeNull();
 });
 
 it("copies a file link path over plain http, which has no async clipboard", async () => {

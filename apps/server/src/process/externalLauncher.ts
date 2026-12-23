@@ -15,6 +15,7 @@ import {
   type LaunchEditorInput,
 } from "@t3tools/contracts";
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
+import { isNetworkPath } from "@t3tools/shared/path";
 import { resolveEditorCommand } from "@t3tools/shared/editor";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isCommandAvailable, resolveSpawnCommand } from "@t3tools/shared/shell";
@@ -34,6 +35,12 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { makeStaleWhileRevalidate } from "../environment/staleWhileRevalidate.ts";
 import * as WindowsShellOpen from "./windowsShellOpen.ts";
+import {
+  macDefaultFileApplication,
+  macFileApplicationPicker,
+  windowsDefaultFileApplication,
+  windowsFileApplicationPicker,
+} from "./fileApplicationPicker.ts";
 import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
 import { toHostDrivePath } from "../workspace/hostDrivePath.ts";
 import { WindowsVerbatimSpawn } from "./windowsVerbatimSpawn.ts";
@@ -538,9 +545,45 @@ export class ExternalLauncher extends Context.Service<
       FileManagerRevealKind | undefined
     >;
     readonly launchBrowser: (target: string) => Effect.Effect<void, ExternalLauncherError>;
+    readonly defaultFileApplication: (path: string) => Effect.Effect<string | null>;
     readonly launchEditor: (input: LaunchEditorInput) => Effect.Effect<void, ExternalLauncherError>;
   }
 >()("t3/process/externalLauncher") {}
+
+const defaultFileApplication = Effect.fn("externalLauncher.defaultFileApplication")(
+  function* (path: string) {
+    const platform = yield* HostProcess.Platform;
+    if (platform !== "darwin" && platform !== "win32") return null;
+    const target = expandHomePath(path, yield* HostProcess.HomeDirectory);
+    if (isNetworkPath(target)) return null;
+    const file = yield* (yield* FileSystem.FileSystem).stat(target);
+    if (file.type !== "File") return null;
+    const launch =
+      platform === "darwin"
+        ? {
+            command: "/usr/bin/osascript",
+            args: ["-l", "JavaScript", "-e", macDefaultFileApplication, "--", target],
+          }
+        : powerShellFileManagerLaunch(
+            target,
+            windowsDefaultFileApplication(
+              escapePowerShellStringLiteral(normalizeWindowsFileManagerPath(target)),
+            ),
+            resolvePowerShellPath(yield* readEditorEnv()),
+          );
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const name = yield* spawner.string(
+      ChildProcess.make(launch.command, launch.args, {
+        stdin: "ignore",
+        stderr: "ignore",
+        detached: false,
+      }),
+    );
+    return name.trim() || null;
+  },
+  Effect.timeout("1 second"),
+  Effect.orElseSucceed(() => null),
+);
 
 const resolveEditorLaunch = Effect.fn("resolveEditorLaunch")(function* (
   input: LaunchEditorInput,
@@ -562,6 +605,48 @@ const resolveEditorLaunch = Effect.fn("resolveEditorLaunch")(function* (
   }
 
   const target = input.cwd;
+  if (input.fileApplication !== undefined) {
+    if (
+      input.editor !== "file-manager" ||
+      input.reveal ||
+      (input.fileApplication === "choose" && platform !== "darwin" && platform !== "win32")
+    ) {
+      return yield* new ExternalLauncherUnsupportedEditorError({ editor: input.editor });
+    }
+    const file = yield* (yield* FileSystem.FileSystem).stat(target).pipe(Effect.option);
+    if (Option.isNone(file) || file.value.type !== "File") {
+      return yield* new ExternalLauncherRevealTargetMissingError({ editor: input.editor, target });
+    }
+    if (platform === "win32") {
+      const literal = escapePowerShellStringLiteral(normalizeWindowsFileManagerPath(target));
+      return {
+        ...powerShellFileManagerLaunch(
+          target,
+          windowsFileApplicationPicker(literal, input.fileApplication),
+          resolvePowerShellPath(env),
+        ),
+        detached: WINDOWS_POWERSHELL_DETACHED,
+        waitForExit: true,
+      };
+    }
+    if (platform === "darwin") {
+      return {
+        editor: input.editor,
+        target,
+        command: "/usr/bin/osascript",
+        args: [
+          "-l",
+          "JavaScript",
+          "-e",
+          macFileApplicationPicker,
+          "--",
+          input.fileApplication,
+          target,
+        ],
+        waitForExit: true,
+      };
+    }
+  }
   let position = input.position;
   if (editorDef.id === "zed" && position?.line !== undefined) {
     // Zed resolves existing paths before positions, so ambiguous spellings must stay literal.
@@ -928,7 +1013,7 @@ const launchEditor = Effect.fn("externalLauncher.launchEditor")(function* (
       }
     }
   }
-  yield* launchEditorProcess(launch);
+  yield* launchEditorProcess(launch, input.fileApplication !== undefined);
 });
 
 const GRAPHICAL_SESSION_ENV_KEYS: ReadonlySet<string> = new Set([
@@ -1049,6 +1134,7 @@ const launchBrowser = Effect.fn("externalLauncher.launchBrowser")(function* (
 
 const launchEditorProcess = Effect.fn("externalLauncher.launchEditorProcess")(function* (
   launch: EditorLaunch,
+  omitScriptArguments: boolean,
 ): Effect.fn.Return<
   void,
   ExternalLauncherError,
@@ -1085,7 +1171,8 @@ const launchEditorProcess = Effect.fn("externalLauncher.launchEditorProcess")(fu
         editor: launch.editor,
         target: launch.target,
         command: spawnCommand.command,
-        args: spawnCommand.args,
+        // The application launch arguments can contain an entire script.
+        args: omitScriptArguments ? [] : spawnCommand.args,
         cause,
       }),
   );
@@ -1161,6 +1248,13 @@ export const make = Effect.gen(function* () {
       function* (target) {
         return yield* launchBrowser(target);
       },
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    ),
+    defaultFileApplication: Effect.fnUntraced(
+      function* (target) {
+        return yield* defaultFileApplication(target);
+      },
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     ),
     launchEditor: Effect.fnUntraced(

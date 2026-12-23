@@ -15,6 +15,11 @@ import {
   revealInFileExplorerLabelForOs,
 } from "~/components/preview/fileExplorerLabel";
 import { useEditorMenuIcons } from "./editorMenuIcons";
+import {
+  openWithMenuItems,
+  useDefaultFileApplication,
+  type OpenWithAction,
+} from "./fileApplications";
 import { readLocalApi } from "./localApi";
 import {
   openRemoteEditorUrl,
@@ -36,7 +41,18 @@ export type FileContextMenuAction =
   | "open"
   /** Submenu parent; never the activated id. */
   | "open-with"
-  | `editor:${EditorId}`;
+  | OpenWithAction;
+
+/** Submenu ids are absent from the top-level items callers merge into their own menus. */
+export function isFileContextMenuAction(id: string): id is FileContextMenuAction {
+  return (
+    id === "reveal-in-folder" ||
+    id === "open" ||
+    id === "default-application" ||
+    id === "choose-application" ||
+    id.startsWith("editor:")
+  );
+}
 
 export interface FileContextMenuTarget {
   readonly environmentId: EnvironmentId | null;
@@ -67,12 +83,16 @@ const EDITOR_LABEL_BY_ID = new Map(EDITORS.map((editor) => [editor.id, editor.la
 export interface FileContextMenuCapabilities {
   readonly revealLabel: string | undefined;
   readonly canOpenDefault: boolean;
+  /** Files can open in an app the user picks, and Open with names the system's app. */
+  readonly canChooseApplication: boolean;
   readonly editorIds: ReadonlyArray<EditorId>;
 }
 
 function buildFileContextMenuItems(input: {
+  readonly target: FileContextMenuTarget;
   readonly hasAbsolutePath: boolean;
   readonly capabilities: FileContextMenuCapabilities;
+  readonly defaultApplication: string | null;
   readonly editorIcons: ReadonlyMap<EditorId, string>;
   readonly resolve: MessageResolver;
 }): readonly ContextMenuItem<FileContextMenuAction>[] {
@@ -92,20 +112,16 @@ function buildFileContextMenuItems(input: {
       icon: "folder-tree",
     });
   }
-  const editorIds = input.capabilities.editorIds.filter((id) => id !== "file-manager");
-  if (editorIds.length > 0) {
-    items.push({
-      id: "open-with",
-      label: input.resolve(msg("Open with")),
-      children: editorIds.map((editorId) => {
-        const iconImage = input.editorIcons.get(editorId);
-        return {
-          id: `editor:${editorId}` as FileContextMenuAction,
-          label: EDITOR_LABEL_BY_ID.get(editorId) ?? editorId,
-          ...(iconImage === undefined ? {} : { iconImage }),
-        };
-      }),
-    });
+  const children = openWithMenuItems({
+    path: input.target.filePath,
+    canChooseApplication: input.capabilities.canChooseApplication && !input.target.isDirectory,
+    defaultApplication: input.target.isDirectory ? null : input.defaultApplication,
+    editorIds: input.capabilities.editorIds,
+    editorIcons: input.editorIcons,
+    chooseApplicationLabel: input.resolve(msg("Choose application…")),
+  });
+  if (children.length > 0) {
+    items.push({ id: "open-with", label: input.resolve(msg("Open with")), children });
   }
   return items;
 }
@@ -139,9 +155,14 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
           : revealInFileExplorerLabelForKind(serverConfig.shellRevealInFileManagerKind, resolve)
         : undefined,
     canOpenDefault: isLocalExec && availableEditors.includes("file-manager"),
+    canChooseApplication:
+      isLocalExec &&
+      availableEditors.includes("file-manager") &&
+      serverConfig?.environment.capabilities.shellChooseApplication === true,
     editorIds: availableEditors,
   };
   const editorIcons = useEditorMenuIcons(availableEditors);
+  const lookupDefaultApplication = useDefaultFileApplication();
 
   const editorFailureTitle = (editor: EditorId) =>
     resolve(msg`Could not open in ${{ editor: EDITOR_LABEL_BY_ID.get(editor) ?? editor }}`);
@@ -153,14 +174,27 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
     const absolutePath = resolveFileContextMenuAbsolutePath(target);
     if (absolutePath === null || environmentId === null) return;
 
+    if (action === "open-with") return;
     const reveal = action === "reveal-in-folder";
-    const editor =
-      action === "open" || reveal
-        ? ("file-manager" as const)
-        : (action.slice("editor:".length) as EditorId);
+    const fileApplication =
+      action === "choose-application"
+        ? ("choose" as const)
+        : action === "default-application" ||
+            (action === "open" && capabilities.canChooseApplication && target.isDirectory !== true)
+          ? ("default" as const)
+          : undefined;
+    const editor = action.startsWith("editor:")
+      ? (action.slice("editor:".length) as EditorId)
+      : ("file-manager" as const);
     if (action === "open" && !capabilities.canOpenDefault) return;
     if (reveal && capabilities.revealLabel === undefined) return;
-    if (action !== "open" && !reveal && !capabilities.editorIds.includes(editor)) return;
+    if (editor !== "file-manager" && !capabilities.editorIds.includes(editor)) return;
+    if (
+      (action === "default-application" || action === "choose-application") &&
+      (!capabilities.canChooseApplication || target.isDirectory === true)
+    ) {
+      return;
+    }
 
     if (remoteHost !== null) {
       const url = buildRemoteOpenUrl({
@@ -180,18 +214,44 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
 
     const result = await openInEditor({
       environmentId,
-      input: { cwd: absolutePath, editor, position: {}, ...(reveal ? { reveal: true } : {}) },
+      input: {
+        cwd: absolutePath,
+        editor,
+        position: {},
+        ...(reveal ? { reveal: true } : {}),
+        ...(fileApplication === undefined ? {} : { fileApplication }),
+      },
     });
     if (result._tag !== "Failure") return;
     toastManager.add({
       type: "error",
       title:
-        action === "open"
+        editor === "file-manager" && !reveal
           ? resolve(msg("Could not open file"))
           : reveal
             ? resolve(msg("Unable to reveal file"))
             : editorFailureTitle(editor),
       description: absolutePath,
+    });
+  };
+
+  /** Names the system's app for a file, which waits on the host for up to 1.5 seconds. */
+  const buildItems = async (target: FileContextMenuTarget) => {
+    const absolutePath = resolveFileContextMenuAbsolutePath(target);
+    const defaultApplication =
+      absolutePath !== null &&
+      environmentId !== null &&
+      capabilities.canChooseApplication &&
+      target.isDirectory !== true
+        ? await lookupDefaultApplication(environmentId, absolutePath)
+        : null;
+    return buildFileContextMenuItems({
+      target,
+      hasAbsolutePath: absolutePath !== null,
+      capabilities,
+      defaultApplication,
+      editorIcons,
+      resolve,
     });
   };
 
@@ -201,26 +261,16 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
     source?: ContextMenuSource,
   ): Promise<void> => {
     const api = readLocalApi();
-    const items = buildFileContextMenuItems({
-      hasAbsolutePath: resolveFileContextMenuAbsolutePath(target) !== null,
-      capabilities,
-      editorIcons,
-      resolve,
-    });
-    if (items.length === 0 || api === undefined) return;
+    if (api === undefined) return;
+    const items = await buildItems(target);
+    if (items.length === 0) return;
     const clicked = await api.contextMenu.show(items, position, source);
     if (clicked === null) return;
     await activate(clicked as FileContextMenuAction, target);
   };
 
   return {
-    buildItems: (target: FileContextMenuTarget) =>
-      buildFileContextMenuItems({
-        hasAbsolutePath: resolveFileContextMenuAbsolutePath(target) !== null,
-        capabilities,
-        editorIcons,
-        resolve,
-      }),
+    buildItems,
     capabilities,
     activate,
     show,

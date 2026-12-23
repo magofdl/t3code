@@ -319,6 +319,9 @@ export const make = Effect.gen(function* () {
       mcpHostedApproval: true,
       shellThreadFamilies: true,
       shellOlderSettled: true,
+      ...(hostPlatform === "darwin" || hostPlatform === "win32"
+        ? { shellChooseApplication: true }
+        : {}),
       htmlPreviewTheme: true,
       agentFeedback: true,
       wsAckWindow: MAX_SOCKET_ACK_WINDOW,

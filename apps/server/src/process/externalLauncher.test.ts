@@ -70,6 +70,7 @@ const layerTest = (input: {
   readonly onUnref?: () => void;
   readonly spawnResult?: (command: ChildProcess.StandardCommand) => MockSpawnResult | undefined;
   readonly existingPaths?: ReadonlyArray<string>;
+  readonly fileOnHost?: (target: string) => string;
   readonly revealInDesktopApp?: (path: string) => boolean;
   readonly openFolder?: (path: string) => WindowsShellOpen.WindowsFolderOpenResult;
 }) => {
@@ -112,6 +113,7 @@ const layerTest = (input: {
             FileSystem.FileSystem,
             Effect.map(FileSystem.FileSystem, (fileSystem) => ({
               ...fileSystem,
+              stat: (path: string) => fileSystem.stat(input.fileOnHost?.(path) ?? path),
               exists: (path: string) =>
                 input.existingPaths?.includes(path)
                   ? Effect.succeed(true)
@@ -581,6 +583,133 @@ it.effect.each([
     const result = yield* ExternalLauncher.resolveWslFileManagerPath(target, "Ubuntu-24.04");
     assert.equal(result, expected);
   }).pipe(Effect.provide(wslpathSpawner(wslpath))),
+);
+
+it.effect.each([
+  { platform: "darwin" as const, file: "/work/Sam's report.pdf", name: "Vista Previa" },
+  { platform: "win32" as const, file: "C:/work/Sam's report.pdf", name: "Adobe Acrobat" },
+])(
+  "looks up a regular file's default app without opening it on $platform",
+  ({ platform, file, name }) =>
+    Effect.gen(function* () {
+      const calls: ChildProcess.StandardCommand[] = [];
+      const layer = layerTest({
+        platform,
+        fileOnHost: (path) => (path === file ? import.meta.filename : path),
+        onSpawn: (command) => calls.push(command),
+        spawnResult: () => ({ stdout: calls.length === 1 ? "  " + name + "\r\n" : "\n" }),
+      });
+      const lookup = (path: string) =>
+        ExternalLauncher.ExternalLauncher.use((launcher) => launcher.defaultFileApplication(path));
+      yield* Effect.gen(function* () {
+        assert.isNull(yield* lookup(import.meta.dirname));
+        assert.isNull(yield* lookup(file + ".missing"));
+        assert.strictEqual(calls.length, 0);
+        assert.strictEqual(yield* lookup(file), name);
+        assert.isNull(yield* lookup(file));
+      }).pipe(Effect.provide(layer));
+      assert.strictEqual(calls.length, 2);
+      const command = calls[0]!;
+      if (platform === "darwin") {
+        assert.deepEqual(command.args.slice(-2), ["--", file]);
+        assert.notInclude(command.args.join(" "), "openURL(");
+      } else {
+        const source = Buffer.from(String(command.args.at(-1)), "base64").toString("utf16le");
+        assert.include(source, "'C:\\work\\Sam''s report.pdf'");
+        assert.notInclude(source, "Invoke-Item");
+        assert.notInclude(source, "SHOpenWithDialog");
+      }
+    }),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() !== "darwin")(
+  "passes the literal path separately on macOS and reports picker failures without the script",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const cwd = path.join(dir, "Sam's résumé:12");
+      yield* fs.writeFileString(cwd, "");
+      const spawned: ChildProcess.StandardCommand[] = [];
+      const layer = layerTest({
+        platform: "darwin",
+        onSpawn: (command) => spawned.push(command),
+        spawnResult: () => ({ exitCode: 1 }),
+      });
+      for (const fileApplication of ["choose", "default"] as const) {
+        const failure = yield* ExternalLauncher.ExternalLauncher.use((launcher) =>
+          launcher.launchEditor({ editor: "file-manager", cwd, fileApplication }),
+        ).pipe(Effect.flip, Effect.provide(layer));
+        const command = spawned.at(-1);
+        assert.strictEqual(command?.command, "/usr/bin/osascript");
+        assert.deepEqual(command?.args.slice(-3), ["--", fileApplication, cwd]);
+        assert.strictEqual(failure._tag, "ExternalLauncherEditorSpawnError");
+        assert.include(failure.message, cwd);
+        assert.notInclude(failure.message, "ObjC.import");
+      }
+      assert.strictEqual(spawned.length, 2);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "opens a literal Windows file by default or by choice, never a directory or missing target",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const document = path.join(dir, "report.pdf");
+      yield* fs.writeFileString(document, "");
+      yield* fs.writeFileString(path.join(dir, "explorer.exe"), "");
+      const cwd = "C:/Users/T3 [draft]/Sam's $report.pdf";
+      const powershell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+      const spawned: ChildProcess.StandardCommand[] = [];
+      yield* Effect.gen(function* () {
+        const launcher = yield* ExternalLauncher.ExternalLauncher;
+        yield* launcher
+          .launchEditor({ editor: "vscode", cwd, fileApplication: "choose" })
+          .pipe(Effect.flip);
+        yield* launcher
+          .launchEditor({ editor: "file-manager", cwd, fileApplication: "choose", reveal: true })
+          .pipe(Effect.flip);
+        for (const fileApplication of ["choose", "default"] as const) {
+          const open = (target: string) =>
+            launcher.launchEditor({ editor: "file-manager", cwd: target, fileApplication });
+          for (const invalid of [dir, path.join(dir, "missing")]) {
+            const failure = yield* open(invalid).pipe(Effect.flip);
+            assert.strictEqual(failure._tag, "ExternalLauncherRevealTargetMissingError");
+          }
+          yield* open(cwd);
+        }
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            platform: "win32",
+            env: { PATH: dir, SYSTEMROOT: "C:\\Windows", PATHEXT: ".EXE" },
+            fileOnHost: (target) => (target === powershell || target === cwd ? document : target),
+            onSpawn: (command) => spawned.push(command),
+          }),
+        ),
+      );
+      assert.strictEqual(spawned.length, 2);
+      const command = spawned[0]!;
+      const defaultOpen = spawned[1]!;
+      assert.strictEqual(defaultOpen.command, powershell);
+      const openSource = Buffer.from(String(defaultOpen.args.at(-1)), "base64").toString("utf16le");
+      assert.include(openSource, "if ([FilePicker]::HasAssociation($file))");
+      assert.include(openSource, "Invoke-Item -LiteralPath $file");
+      assert.strictEqual(command.command, powershell);
+      assert.strictEqual(command.options.detached, false);
+      const source = Buffer.from(String(command.args.at(-1)), "base64").toString("utf16le");
+      assert.notInclude(source, "[FilePicker]::HasAssociation($file)");
+      assert.notInclude(source, "Invoke-Item");
+      for (const script of [source, openSource]) {
+        assert.include(script, "$file = 'C:\\Users\\T3 [draft]\\Sam''s $report.pdf'");
+        assert.include(script, "SHOpenWithDialog");
+        assert.include(script, "[FilePicker]::Show($file)");
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.live.skipIf(!windowsHost)("opens Windows folders through the default shell handler", () =>

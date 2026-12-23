@@ -170,6 +170,8 @@ export const LaunchEditorInput = Schema.Struct({
   projectRoot: Schema.optional(TrimmedNonEmptyString),
   /** Only for file-manager; requires the server's shellRevealInFileManager capability. */
   reveal: Schema.optional(Schema.Boolean),
+  /** Open a regular file via file-manager. Only request "choose" with shellChooseApplication. */
+  fileApplication: Schema.optionalKey(Schema.Literals(["default", "choose"])),
 });
 export type LaunchEditorInput = typeof LaunchEditorInput.Type;
 

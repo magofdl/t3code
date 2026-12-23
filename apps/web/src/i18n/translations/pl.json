@@ -10962,6 +10962,8 @@
   "e302f2ff8b95e12b": "Nie udało się skopiować ścieżki względnej",
   "62464c2e857ca14f": "Nie udało się skopiować pełnej ścieżki",
   "b0f0eb1ac68d5dc8": "Clipboard API jest niedostępne.",
+  "9c76d9013f450145": "Wybierz aplikację…",
+  "f6bed254558d0a81": "Otwórz w domyślnej aplikacji",
   "c0da2587fc795ced": "Podejrzyj multimedia",
   "ca22903258f8a238": "Otwórz w zintegrowanej przeglądarce",
   "46377bad527326ed": "Pobierz",
@@ -11179,7 +11181,6 @@
     }
   ],
   "d951cb8c12ccd52e": "Otwórz w…",
-  "88c91fd12cf0f7d7": "Wybierz edytor",
   "cdda050d769e26c1": "Przełącz panel szczegółów wątku",
   "635f510f4af6bde9": ["Przełącz szczegóły wątku (", ["shortcut"], ")"],
   "5dbd0ec36daececc": "Przełącz szczegóły wątku",

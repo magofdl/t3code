@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
-import { serializeComposerFileLink } from "./composerTrigger.ts";
+import { composerFileLinkPath, serializeComposerFileLink } from "./composerTrigger.ts";
+import { stripSlashPrefixedWindowsDrive } from "./path.ts";
 import {
   extractInlineCodeSpans,
   extractMarkdownLinkHrefs,
+  resolveMarkdownFileLink,
   resolveMarkdownFileLinkTarget,
 } from "./markdownLinks.ts";
 
@@ -64,6 +66,8 @@ describe("parseMarkdownFileLink", () => {
     ["a,b.md", "a,b.md"],
     ["hi!.md", "hi!.md"],
     ["odd/C%23.md", "odd/C#.md"],
+    ["report%20%E2%80%A2%20%5B%C3%A1%5D.pdf", "report • [á].pdf"],
+    ["docs/report%20%E2%80%A2%20Q1.pdf", "docs/report • Q1.pdf"],
   ])("recognizes %s as a file", (href, path) => {
     expect(parseMarkdownFileLink(href)?.path).toBe(path);
   });
@@ -147,6 +151,63 @@ describe("parseMarkdownFileLink", () => {
       line: 42,
       endLine: 64,
     });
+  });
+});
+
+describe("document link properties", () => {
+  const names = [
+    "informe",
+    "a b",
+    "á",
+    "a\u0301",
+    "資料",
+    "A • B",
+    "[1]",
+    "O'Brien",
+    "d’Angelo",
+    "100%",
+    "%20",
+    "A#1",
+    "$x",
+    "(b)",
+    "a & b",
+  ];
+  const paths = ["", "Q1/", "Datos 2026/", "試験/A • B/"].flatMap((folder) =>
+    names.flatMap((name) =>
+      ["pdf", "xlsx", "sinapp46174qz92"].map((ext) => `${folder}${name}.${ext}`),
+    ),
+  );
+  const destination = (path: string) => {
+    const link = serializeComposerFileLink(path);
+    return link.slice(link.indexOf("](") + 2, -1);
+  };
+
+  it("round-trips supported document names without a second decode", () => {
+    for (const path of paths) {
+      const href = destination(path);
+      const parsed = parseMarkdownFileLink(href);
+      expect(parsed && composerFileLinkPath(href, parsed.path), href).toBe(path);
+    }
+  });
+
+  it("keeps file identity and position stable across host roots", () => {
+    for (const path of paths) {
+      const href = destination(path);
+      for (const root of ["/Users/qa/docs", "C:\\Users\\qa\\docs"]) {
+        const windows = root.startsWith("C:");
+        const expected = windows ? `${root}\\${path.replaceAll("/", "\\")}` : `${root}/${path}`;
+        const normalized = stripSlashPrefixedWindowsDrive(windows ? `/${expected}` : expected);
+        expect(normalized).toBe(expected);
+        expect(stripSlashPrefixedWindowsDrive(normalized)).toBe(normalized);
+        for (const suffix of ["", "#L12C3"]) {
+          const result = resolveMarkdownFileLink(href + suffix, root);
+          expect(result?.position, `${root} · ${href}${suffix}`).toEqual({
+            path: expected,
+            ...(suffix ? { line: 12, column: 3 } : {}),
+          });
+        }
+      }
+    }
   });
 });
 
